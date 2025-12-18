@@ -1,0 +1,316 @@
+import pandas as pd
+import numpy as np
+
+from statsmodels.miscmodels.ordinal_model import OrderedModel
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+from scipy.stats import chi2, norm
+
+
+# -------------------------------------------------
+# Abifunktsioonid
+# -------------------------------------------------
+def single_choice_to_label(df, cols, sep="__", out_col=None, strict=True):
+    if out_col is None:
+        out_col = cols[0].split(sep, 1)[0]
+
+    idx = df[cols].values.argmax(axis=1)
+    picked_col = np.array(cols)[idx]
+    s = df[cols].sum(axis=1)
+
+    labels = pd.Series(picked_col, index=df.index).str.split(sep, n=1).str[1]
+    labels = labels.where(s == 1, np.nan) if strict else labels.where(s >= 1, np.nan)
+
+    df[out_col] = labels
+    return df
+
+
+def single_choice_to_score(df, cols, score_map, sep="__", out_col=None, strict=True):
+    if out_col is None:
+        out_col = cols[0].split(sep, 1)[0] + "_score"
+
+    df = single_choice_to_label(df, cols, sep=sep, out_col=out_col + "_label", strict=strict)
+    df[out_col] = df[out_col + "_label"].map(score_map)
+    return df
+
+
+def to_dummy_int(df, cols):
+    if not cols:
+        return df
+    df[cols] = df[cols].apply(pd.to_numeric, errors="coerce").fillna(0).astype(int)
+    return df
+
+
+def make_dummies_01(series, prefix, drop_first=True, index=None):
+    """Tagasta dummy'd alati 0/1 int kujul (mitte bool)."""
+    if series is None:
+        return pd.DataFrame(index=index)
+    d = pd.get_dummies(series.astype("category"), prefix=prefix, drop_first=drop_first)
+    # pd.get_dummies võib anda bool; tee 0/1 int
+    d = d.astype(int)
+    if index is not None:
+        d = d.reindex(index=index, fill_value=0)
+    return d
+
+
+def ensure_numeric_exog(X: pd.DataFrame) -> pd.DataFrame:
+    """
+    Statsmodelsile sobivaks:
+    - bool -> int
+    - kõik veerud numeric (coerce)
+    - float dtype
+    """
+    # bool -> int
+    bool_cols = X.select_dtypes(include=["bool"]).columns
+    if len(bool_cols) > 0:
+        X[bool_cols] = X[bool_cols].astype(int)
+
+    # object -> numeric (kui kuskil on string)
+    X = X.apply(pd.to_numeric, errors="coerce")
+
+    # lõplikult float
+    return X.astype(float)
+
+
+def confusion_matrix_from_probs(probs, y_true, classes):
+    """
+    probs: ndarray (n x K) või DataFrame (n x K)
+    y_true: Series või array (int)
+    classes: järjestatud klassid (nt [0,1,2,3])
+    """
+    probs_arr = np.asarray(probs)
+    y_pred = probs_arr.argmax(axis=1)
+
+    return pd.crosstab(
+        pd.Categorical(y_true, categories=classes, ordered=True),
+        pd.Categorical(y_pred, categories=classes, ordered=True),
+        rownames=["Tegelik"],
+        colnames=["Ennustatud"],
+        dropna=False
+    )
+
+
+# -------------------------------------------------
+# 1) Loe andmed
+# -------------------------------------------------
+df = pd.read_csv(r"total_regressiooniks_dummid.csv", sep=";")
+if "id" not in df.columns:
+    df.insert(0, "id", np.arange(1, len(df) + 1))
+
+sep = "__"
+dummy_cols = [c for c in df.columns if sep in c]
+
+groups = {}
+for c in dummy_cols:
+    q, opt = c.split(sep, 1)
+    groups.setdefault(q, []).append(c)
+
+
+# -------------------------------------------------
+# 2) y: AI kasutussagedus (ordinaalne 0..3)
+# -------------------------------------------------
+FREQ_Q = "Kui regulaarselt Te oma igapäevatöös kasutate tehisintellekti põhiseid tööriistu või lahendusi?"
+if FREQ_Q not in groups:
+    raise ValueError(f"Puuduvad kasutussageduse dummy-veerud. Otsisin groups-ist: {FREQ_Q}")
+
+freq_map = {
+    "Ei ole kasutanud": 0,
+    "Mõni kord kuus": 1,
+    "Vähemalt korra nädalas": 2,
+    "Igapäevaselt": 3,
+}
+
+df = single_choice_to_score(df, groups[FREQ_Q], freq_map, out_col=FREQ_Q, strict=True)
+
+df[FREQ_Q] = pd.to_numeric(df[FREQ_Q], errors="coerce")
+df = df.loc[df[FREQ_Q].notna()].copy()
+df[FREQ_Q] = df[FREQ_Q].astype(int)
+
+allowed_classes = [0, 1, 2, 3]
+df = df[df[FREQ_Q].isin(allowed_classes)].copy()
+
+
+# -------------------------------------------------
+# 3) Sünniaasta (pidev) ja indeksid
+# -------------------------------------------------
+BIRTHYEAR_COL = "Sünniaasta"
+if BIRTHYEAR_COL not in df.columns:
+    raise ValueError(f"Sünniaasta veerg puudub: {BIRTHYEAR_COL}")
+
+df["synniaasta"] = pd.to_numeric(df[BIRTHYEAR_COL], errors="coerce")
+df = df.loc[df["synniaasta"].notna()].copy()
+df["synniaasta_c"] = df["synniaasta"] - df["synniaasta"].mean()
+
+TASK_PREFIX = "Milliste ülesannete lahendamisel olete tehisintellekti kasutanud? (valige kõik sobivad)__"
+TOOL_PREFIX = "Milliseid tehisintellekti tööriistu kasutate igapäevatöös? (valige kõik sobivad)__"
+RISK_PREFIX = "Milliseid riske või probleeme olete täheldanud seoses tehisintellekti kasutamisega oma igapäevatöös?__"
+
+task_cols = [c for c in df.columns if c.startswith(TASK_PREFIX)]
+tool_cols = [c for c in df.columns if c.startswith(TOOL_PREFIX)]
+risk_cols = [c for c in df.columns if c.startswith(RISK_PREFIX)]
+
+df = to_dummy_int(df, task_cols)
+df = to_dummy_int(df, tool_cols)
+df = to_dummy_int(df, risk_cols)
+
+df["AI_kasutuse_laius_indeks"] = df[task_cols].sum(axis=1) if task_cols else 0
+df["AI_toolide_arv_indeks"] = df[tool_cols].sum(axis=1) if tool_cols else 0
+df["Riskide_indeks"] = df[risk_cols].sum(axis=1) if risk_cols else 0
+
+
+# -------------------------------------------------
+# 4) Ametikoht ja ettevõte dummy'd (0/1 int)
+# -------------------------------------------------
+ROLE_COL = "Milline on Teie ametikoht või töö iseloom?"
+FIRM_COL = "Ettevõte"  # muuda, kui teise nimega
+
+role_dummies = pd.DataFrame(index=df.index)
+if ROLE_COL in df.columns:
+    role_map = {
+        1: "Spetsialist / analüütik",
+        2: "Juhtkond / keskastmejuht",
+        3: "Teenindus / klienditugi",
+        4: "Müük",
+        5: "Tarkvaraarendaja",
+    }
+    role_label = df[ROLE_COL].map(role_map)
+    role_dummies = make_dummies_01(role_label, prefix="role", drop_first=True, index=df.index)
+
+firm_dummies = pd.DataFrame(index=df.index)
+if FIRM_COL in df.columns:
+    firm_dummies = make_dummies_01(df[FIRM_COL], prefix="firm", drop_first=True, index=df.index)
+
+
+# -------------------------------------------------
+# 5) Koosta X ja y (OrderedModel-is const-i ei lisa)
+# -------------------------------------------------
+base_cols = ["AI_kasutuse_laius_indeks", "AI_toolide_arv_indeks", "Riskide_indeks", "synniaasta_c"]
+
+optional_cols = [c for c in ["employer_support_level", "Loodud_eelduste_indeks"] if c in df.columns]
+
+X = pd.concat(
+    [df[base_cols + optional_cols], role_dummies, firm_dummies],
+    axis=1
+)
+
+# kriitiline: tee X statsmodelsile sobivaks
+X = ensure_numeric_exog(X)
+
+y = df[FREQ_Q].astype(int)
+
+model_df = pd.concat([y.rename("y"), X], axis=1).dropna()
+y_m = model_df["y"].astype(int)
+X_m = model_df.drop(columns=["y"]).astype(float)  # topelt-kindlustus
+
+
+# -------------------------------------------------
+# 6) Ordinaalregressioon (Ordered Logit)
+# -------------------------------------------------
+ord_mod = OrderedModel(endog=y_m, exog=X_m, distr="logit")
+res = ord_mod.fit(method="bfgs", disp=False)
+print(res.summary())
+
+
+# -------------------------------------------------
+# 7) Diagnostika / kontrollid
+# -------------------------------------------------
+# 7.1 LR-test nullmudeliga (ainult läved; exog = tühi)
+
+def llf_null_ordered(y, classes=None, distr="logit", eps=1e-12):
+    """
+    Nullmudeli log-tõepära ordinaallogitis/probitis (ainult thresholds).
+    y: int seeria/array (nt 0..3)
+    classes: järjestatud klassid (nt [0,1,2,3]); kui None, tuletatakse y-st
+    distr: "logit" või "probit"
+    """
+    y = np.asarray(y, dtype=int)
+    if classes is None:
+        classes = np.sort(np.unique(y))
+    classes = np.asarray(classes, dtype=int)
+    K = len(classes)
+    if K < 3:
+        raise ValueError("Ordinaalmudel vajab vähemalt 3 kategooriat, et thresholds oleks mõttekas.")
+
+    # sagedused
+    counts = np.array([(y == c).sum() for c in classes], dtype=float)
+    n = counts.sum()
+
+    # kumulatiivsed osakaalud P(Y <= j) j=0..K-2
+    cum_probs = np.cumsum(counts)[:-1] / n
+
+    # kaitse 0/1 vastu
+    cum_probs = np.clip(cum_probs, eps, 1 - eps)
+
+    # thresholds: logit(cumprob) või probit(cumprob)
+    if distr == "logit":
+        a = np.log(cum_probs / (1 - cum_probs))
+        F = lambda z: 1 / (1 + np.exp(-z))
+    elif distr == "probit":
+        a = norm.ppf(cum_probs)
+        F = lambda z: norm.cdf(z)
+    else:
+        raise ValueError("distr peab olema 'logit' või 'probit'.")
+
+    # nullmudeli kategooriatõenäosused
+    p = np.empty(K, dtype=float)
+    p[0] = F(a[0])
+    for j in range(1, K - 1):
+        p[j] = F(a[j]) - F(a[j - 1])
+    p[K - 1] = 1 - F(a[K - 2])
+
+    p = np.clip(p, eps, 1.0)  # log(0) kaitse
+
+    # log-tõepära
+    llf = np.sum(counts * np.log(p))
+    return llf
+
+# ---- LR-test ja McFadden pseudo-R2 (nullmudel käsitsi) ----
+llf_full = res.llf
+llf_null = llf_null_ordered(y_m, classes=[0,1,2,3], distr="logit")  # kui mudel on logit
+# llf_null = llf_null_ordered(y_m, classes=[0,1,2,3], distr="probit")  # kui mudel on probit
+
+LR = 2 * (llf_full - llf_null)
+df_lr = X_m.shape[1]
+p_lr = 1 - chi2.cdf(LR, df_lr)
+
+print("\nLR-test (mudel vs nullmudel):")
+print(f"LR = {LR:.3f}, df = {df_lr}, p = {p_lr:.6f}")
+
+mcfadden_r2 = 1 - (llf_full / llf_null)
+print(f"\nMcFadden pseudo-R²: {mcfadden_r2:.4f}")
+
+# 7.2 McFadden pseudo-R²
+mcfadden_r2 = 1 - (res.llf / llf_null)
+print(f"\nMcFadden pseudo-R²: {mcfadden_r2:.4f}")
+
+# 7.3 AIC / BIC
+print(f"\nAIC: {res.aic:.3f}")
+try:
+    print(f"BIC: {res.bic:.3f}")
+except Exception:
+    pass
+
+# 7.4 VIF
+vif = pd.DataFrame({
+    "variable": X_m.columns,
+    "VIF": [variance_inflation_factor(X_m.values, i) for i in range(X_m.shape[1])]
+}).sort_values("VIF", ascending=False)
+
+print("\nVIF tabel:")
+print(vif)
+
+# 7.5 Confusion matrix + täpsus
+probs = res.model.predict(res.params, exog=X_m)  # ndarray (n x K)
+
+cm = confusion_matrix_from_probs(probs, y_m, classes=allowed_classes)
+print("\nConfusion matrix (tegelik vs ennustatud):")
+print(cm)
+
+y_pred = np.asarray(probs).argmax(axis=1)
+acc = (y_pred == y_m.values).mean()
+print(f"\nTäpsus (argmax): {acc:.4f}")
+
+print(
+    "\nMärkus: proportional odds (parallel lines) eeldus on ordered logit/probit puhul keskne.\n"
+    "Statsmodels ei anna Brant-testi otse. Kui vajad ametlikku testi, tee see eraldi (nt R-is),\n"
+    "või kasuta robustsuskontrollina multinomiaalset logitit."
+)
